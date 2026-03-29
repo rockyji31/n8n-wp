@@ -123,12 +123,27 @@ jobs:
       - name: 🌐 Generate Public URL (Cloudflare Quick Tunnel)
         run: |
           echo "Starting Anonymous Cloudflare Tunnel..."
-          docker run -d --name tunnel --network host cloudflare/cloudflared:latest tunnel --url http://localhost:80 > tunnel_logs.txt 2>&1
+          docker run -d --name tunnel --network host cloudflare/cloudflared:latest tunnel --url http://localhost:80
           
-          echo "Waiting for URL generation (10 seconds)..."
-          sleep 10
+          echo "Waiting for Cloudflare to assign a URL..."
+          TUNNEL_URL=""
           
-          TUNNEL_URL=$(docker logs tunnel 2>&1 | grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' | head -n 1)
+          # Smart polling loop: Check logs every 2 seconds for up to 30 seconds
+          for i in {1..15}; do
+            sleep 2
+            TUNNEL_URL=$(docker logs tunnel 2>&1 | grep -o 'https://[a-zA-Z0-9-]*\.trycloudflare\.com' | head -n 1)
+            if [ -n "$TUNNEL_URL" ]; then
+              echo "✅ URL generated successfully!"
+              break
+            fi
+            echo "Still waiting for Cloudflare edge... ($((i*2))s)"
+          done
+          
+          if [ -z "$TUNNEL_URL" ]; then
+            echo "❌ Failed to get Cloudflare URL. Tunnel might be blocked or delayed."
+            docker logs tunnel
+            exit 1
+          fi
           
           echo "======================================================"
           echo "✅ SYSTEM IS LIVE FOR TESTING!"
@@ -136,7 +151,6 @@ jobs:
           echo "📱 WhatsApp Link URL: $TUNNEL_URL/link"
           echo "======================================================"
           
-          # Push URL to GitHub Actions Summary Dashboard
           echo "### 🚀 Nexus Test Environment is LIVE!" >> $GITHUB_STEP_SUMMARY
           echo "- **n8n Dashboard:** [$TUNNEL_URL]($TUNNEL_URL)" >> $GITHUB_STEP_SUMMARY
           echo "- **Link WhatsApp:** [$TUNNEL_URL/link]($TUNNEL_URL/link)" >> $GITHUB_STEP_SUMMARY
