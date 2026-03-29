@@ -1,0 +1,476 @@
+name: "Nexus core"
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  production-deployment:
+    name: "Deploy & Synchronize Node Services"
+    runs-on: ubuntu-latest
+    timeout-minutes: 360 
+    
+    steps:
+      # ==================================================================
+      # [PHASE 1]: DEPENDENCY CACHING (Optimizes CI/CD Pipeline speed)
+      # ==================================================================
+      - name: 📥 Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: 📦 Restore Module Cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            n8n_data/nodes
+            n8n_data/node_modules
+            whatsapp/node_modules
+            node_modules
+          key: nexus-prod-cache-${{ runner.os }}
+
+      # ==================================================================
+      # [PHASE 2]: ENVIRONMENT PROVISIONING (Background build process)
+      # ==================================================================
+      - name: ⚙️ Provision Virtual Environment
+        run: |
+          sudo fallocate -l 4G /swapfile || true && sudo chmod 600 /swapfile || true && sudo mkswap /swapfile || true && sudo swapon /swapfile || true
+          sudo sysctl -w net.core.default_qdisc=fq && sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+          sudo apt-get update && sudo apt-get install -y sqlite3 curl zip jq
+          
+          npm init -y
+          npm config set registry https://registry.npmjs.org/
+          npm install @supabase/supabase-js
+
+      - name: 🐋 Pull & Compile Service Images
+        run: |
+          echo "Preparing microservice containers..."
+          docker pull cloudflare/cloudflared:latest
+          docker pull n8nio/n8n:latest
+          docker pull caddy:latest
+          docker pull node:20-alpine
+          
+          mkdir -p whatsapp public n8n_data/nodes n8n_data/node_modules
+          # qrcode hatakar node-cache rakha hai
+          echo '{"name":"wa-node","dependencies":{"@whiskeysockets/baileys":"^6.7.0","axios":"^1.6.0","express":"^4.18.2","mongoose":"^8.0.0","pino":"^8.16.1","node-cache":"^5.1.2"}}' > whatsapp/package.json
+          
+          # Compiling essential native binaries
+          docker run --rm -v $(pwd)/whatsapp:/app -w /app node:20-alpine sh -c "apk add --no-cache git ffmpeg python3 make g++ libc6-compat && npm install"
+          docker run --rm -v $(pwd)/n8n_data:/n8n_data -w /n8n_data node:20-alpine sh -c "apk add --no-cache python3 make g++ libc6-compat && npm install libsodium-wrappers"
+
+      # ==================================================================
+      # [PHASE 3]: ZERO-DOWNTIME ROLLING UPDATE PROTOCOL
+      # ==================================================================
+      - name: 🤝 Execute Stateful Handover
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Scanning for previous deployment state..."
+          OLD_RUN=$(gh run list --workflow="main.yml" --json databaseId,status -q '[.[] | select(.databaseId != '${{ github.run_id }}' and (.status == "in_progress" or .status == "queued" or .status == "waiting" or .status == "requested"))] | .[0]?.databaseId')
+          
+          if [ -n "$OLD_RUN" ] && [ "$OLD_RUN" != "null" ]; then
+            echo "Previous deployment detected (ID: $OLD_RUN). Initiating graceful state transfer..."
+            gh run cancel $OLD_RUN
+            
+            echo "Awaiting state synchronization completion (Max timeout 3m)..."
+            for i in {1..36}; do
+              STATUS=$(gh run view $OLD_RUN --json status -q '.status' 2>/dev/null || echo "completed")
+              if [ "$STATUS" != "in_progress" ] && [ "$STATUS" != "queued" ] && [ "$STATUS" != "waiting" ]; then 
+                echo "State transfer successful. Terminating legacy instance."
+                break
+              fi
+              sleep 5
+            done
+          else
+            echo "No active deployments found. Initializing primary boot sequence."
+          fi
+
+      # ==================================================================
+      # [PHASE 4]: DATABASE SYNCHRONIZATION (Supabase Native Strategy)
+      # ==================================================================
+      - name: 💾 Synchronize Persistent Volumes
+        env:
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ZIP_PASS: ${{ secrets.ZIP_PASSWORD }}
+        run: |
+          cat << 'EOF' > db_manager.js
+          const { createClient } = require('@supabase/supabase-js');
+          const fs = require('fs'); const { execSync } = require('child_process');
+          
+          const sbUrl = process.env.SUPABASE_URL;
+          if (!sbUrl) process.exit(1);
+
+          const sb = createClient(sbUrl, process.env.SUPABASE_KEY);
+          const live='n8n_data/database.sqlite', safe='n8n_data/db_snap.sqlite';
+
+          async function retry(fn) {
+            for (let i=0; i<3; i++) {
+              try { await fn(); return; } catch (err) { await new Promise(r => setTimeout(r, 2000)); }
+            }
+          }
+
+          async function run(mode) {
+            if(mode==='down') {
+              console.log("Restoring previous state from Cloud Storage...");
+              await retry(async () => {
+                 const { data, error } = await sb.storage.from('bot-storage').download('database.sqlite');
+                 if(!error && data) {
+                   fs.writeFileSync(live, Buffer.from(await data.arrayBuffer()));
+                   try { execSync("sqlite3 " + live + " 'PRAGMA journal_mode=WAL;'"); } catch(e) {}
+                   console.log("Volume restoration complete.");
+                 } else {
+                   console.log("No existing volume found. Provisioning new database.");
+                 }
+              });
+            } else if (mode === 'up_fast') {
+              console.log("Creating rapid snapshot for rolling update...");
+              if(!fs.existsSync(live)) return;
+              
+              if(fs.existsSync(safe)) fs.unlinkSync(safe);
+              try { execSync("sqlite3 " + live + " \".backup '" + safe + "'\""); } catch(e) {}
+              
+              await retry(async () => {
+                 await sb.storage.from('bot-storage').upload('database.sqlite', fs.readFileSync(safe), { upsert: true });
+              });
+              console.log("Snapshot secured to Cloud Storage.");
+              
+            } else if (mode === 'up_full') {
+              console.log("Executing periodic health backup...");
+              if(!fs.existsSync(live)) return;
+              
+              try { execSync("sqlite3 " + live + " 'VACUUM;'"); } catch(e) {}
+              if(fs.existsSync(safe)) fs.unlinkSync(safe);
+              try { execSync("sqlite3 " + live + " \".backup '" + safe + "'\""); } catch(e) {}
+
+              await retry(async () => {
+                 await sb.storage.from('bot-storage').upload('database.sqlite', fs.readFileSync(safe), { upsert: true });
+              });
+
+              try {
+                  execSync("docker exec n8n n8n export:workflow --all --output=/home/node/.n8n/workflows.json");
+                  execSync("docker exec n8n n8n export:credentials --all --decrypted --output=/home/node/.n8n/creds_decrypted.json");
+                  execSync(`cd n8n_data && zip -P ${process.env.ZIP_PASS} n8n_secrets.zip creds_decrypted.json workflows.json`);
+                  
+                  const tgMsg1 = `📎 Periodic Backup: Production Secrets\nPassword: ${process.env.ZIP_PASS}`;
+                  execSync(`curl -s -F document=@n8n_data/n8n_secrets.zip -F caption="${tgMsg1}" https://api.telegram.org/bot${process.env.TG_TOKEN}/sendDocument?chat_id=${process.env.TG_ID}`);
+                  
+                  const tgMsg2 = `📎 Periodic Backup: Application DB\nTime: ${new Date().toISOString()}`;
+                  execSync(`curl -s -F document=@${safe} -F caption="${tgMsg2}" https://api.telegram.org/bot${process.env.TG_TOKEN}/sendDocument?chat_id=${process.env.TG_ID}`);
+                  
+                  execSync("rm -f n8n_data/creds_decrypted.json n8n_data/workflows.json n8n_data/n8n_secrets.zip");
+              } catch(err) {}
+            }
+          }
+          run(process.argv[2]);
+          EOF
+          
+          node db_manager.js down
+          sudo chmod -R 777 n8n_data
+
+      # ==================================================================
+      # [PHASE 4.5]: COMMUNITY EXTENSIONS (Persistent Node Installation)
+      # ==================================================================
+      - name: 🧩 Configure Community Extensions
+        run: |
+          echo "Provisioning persistent community nodes..."
+          mkdir -p n8n_data/nodes
+          cd n8n_data/nodes
+          
+          if [ ! -f package.json ]; then
+            npm init -y
+          fi
+          
+          echo "Installing n8n-nodes-unlimited-fallback-agent..."
+          npm install n8n-nodes-unlimited-fallback-agent --legacy-peer-deps --no-fund --no-audit
+          
+          cd ../..
+          sudo chmod -R 777 n8n_data
+          echo "Community extensions provisioned successfully."
+
+      # ==================================================================
+      # [PHASE 5]: MICROSERVICES DEPLOYMENT (n8n, Baileys, Cloudflare)
+      # ==================================================================
+      - name: 🚀 Deploy Production Services
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CF_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN }}
+        run: |
+          docker network create prod-net || true
+          
+          docker run -d --name cloudflared --network host --restart unless-stopped \
+            cloudflare/cloudflared:latest tunnel --no-autoupdate run --token $CF_TOKEN
+          
+          docker run -d --name n8n --network prod-net --restart unless-stopped \
+            -v $(pwd)/n8n_data:/home/node/.n8n \
+            -e N8N_ENCRYPTION_KEY="${{ secrets.N8N_ENCRYPTION_KEY }}" \
+            -e WEBHOOK_URL="https://nexusautomation.dpdns.org" \
+            -e NODE_OPTIONS="--max-old-space-size=2048" \
+            -e DB_SQLITE_VACUUM_ON_STARTUP=true \
+            -e NODE_FUNCTION_ALLOW_BUILTIN=* \
+            -e NODE_FUNCTION_ALLOW_EXTERNAL=* \
+            -e EXECUTIONS_DATA_PRUNE=true \
+            -e EXECUTIONS_DATA_MAX_AGE=48 \
+            -e EXECUTIONS_DATA_PRUNE_MAX_COUNT=100 \
+            -e N8N_WORKFLOW_HISTORY_ENABLED=false \
+            -e N8N_DIAGNOSTICS_ENABLED=false \
+            -e N8N_VERSION_NOTIFICATIONS_ENABLED=false \
+            n8nio/n8n
+
+          cat << 'EOF' > whatsapp/index.js
+          const { default: makeWASocket, DisconnectReason, BufferJSON, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+          const express = require('express'); const axios = require('axios'); const mongoose = require('mongoose'); const pino = require('pino');
+          const NodeCache = require('node-cache');
+          const app = express(); app.use(express.json());
+          const PORT = 10000;
+          const N8N_URL = "http://n8n:5678/webhook/whatsapp"; 
+          const MONGO_URL = process.env.MONGODB_URI;
+
+          const AuthModel = mongoose.model('Auth_Multi_V3', new mongoose.Schema({ _id: String, data: Object }), 'auth_multi_v3');
+          const sessions = { v1: null, v2: null };
+          const pairingCodes = { v1: null, v2: null };
+
+          async function useAuth(v) {
+              if(mongoose.connection.readyState === 0) await mongoose.connect(MONGO_URL, { dbName: 'wa_bot_db' });
+              
+              const writeData = async (data, id) => { 
+                  const json = JSON.parse(JSON.stringify(data, BufferJSON.replacer)); 
+                  await AuthModel.findOneAndUpdate({ _id: `${v}-${id}` }, { data: json }, { upsert: true }); 
+              };
+              const readData = async (id) => { 
+                  const doc = await AuthModel.findById(`${v}-${id}`); 
+                  return doc ? JSON.parse(JSON.stringify(doc.data), BufferJSON.reviver) : null; 
+              };
+              const removeData = async (id) => { await AuthModel.findByIdAndDelete(`${v}-${id}`); };
+              
+              const creds = (await readData('creds')) || (await (require('@whiskeysockets/baileys').initAuthCreds)());
+
+              return { 
+                  state: { creds, keys: { 
+                      get: async (t, i) => { 
+                          const d = {}; 
+                          await Promise.all(i.map(async id => { 
+                              let vd = await readData(`${t}-${id}`); 
+                              if (t === 'app-state-sync-key' && vd) vd = require('@whiskeysockets/baileys/lib/Utils/auth-utils').proto.Message.AppStateSyncKeyData.fromObject(vd); 
+                              if (vd) d[id] = vd; 
+                          })); return d; 
+                      }, 
+                      set: async (d) => { 
+                          for (const c in d) for (const i in d[c]) { 
+                              const val = d[c][i]; val ? await writeData(val, `${c}-${i}`) : await removeData(`${c}-${i}`); 
+                          } 
+                      } 
+                  } }, 
+                  saveCreds: () => writeData(creds, 'creds') 
+              };
+          }
+
+          async function sendWebhookWithRetry(payload, retries = 5) {
+              for (let i = 0; i < retries; i++) {
+                  try {
+                      await axios.post(N8N_URL, payload);
+                      return; 
+                  } catch (err) {
+                      if (i === retries - 1) console.error("Webhook failed completely after retries.");
+                      else await new Promise(r => setTimeout(r, 4000));
+                  }
+              }
+          }
+
+          async function start(v) {
+              const { state, saveCreds } = await useAuth(v);
+              const { version } = await fetchLatestBaileysVersion();
+              const msgRetryCounterCache = new NodeCache();
+              
+              const sock = makeWASocket({ version, auth: state, logger: pino({ level: 'silent' }), browser: ["Ubuntu", "Chrome", "20.0"], msgRetryCounterCache });
+              
+              sessions[v] = sock;
+              sock.ev.on('creds.update', saveCreds);
+              
+              sock.ev.on('connection.update', (u) => { 
+                  if(u.connection === 'open') { pairingCodes[v] = null; }
+                  if(u.connection === 'close' && u.lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut) setTimeout(() => start(v), 5000);
+              });
+              
+              sock.ev.on('messages.upsert', async ({ messages }) => {
+                  const msg = messages[0]; 
+                  if(!msg.message || msg.key.fromMe) return;
+                  await sendWebhookWithRetry({ vendor: v, full_json: msg });
+              });
+          }
+
+          app.get('/link', async (req, res) => {
+              const v = req.query.v || 'v1';
+              const phone = req.query.phone;
+              
+              if(sessions[v]?.user) return res.send(`<meta http-equiv="refresh" content="5"><div style="text-align:center; font-family:sans-serif; margin-top:50px;"><h1>✅ ${v} Connected Successfully</h1></div>`);
+              
+              if(phone) {
+                  try {
+                      const cleanPhone = phone.replace(/[^0-9]/g, '');
+                      const code = await sessions[v].requestPairingCode(cleanPhone);
+                      pairingCodes[v] = code;
+                      return res.redirect(`/link?v=${v}`);
+                  } catch (err) {
+                      return res.send(`<div style="text-align:center; font-family:sans-serif; margin-top:50px;"><h1>❌ Error generating code: ${err.message}</h1><br><a href="/link?v=${v}" style="font-size:18px;">Try Again</a></div>`);
+                  }
+              }
+
+              if(pairingCodes[v]) {
+                  return res.send(`
+                      <meta http-equiv="refresh" content="5">
+                      <div style="text-align:center; font-family:sans-serif; margin-top: 50px;">
+                          <h1>🔗 Pairing Code for ${v}</h1>
+                          <h2 style="font-size: 50px; letter-spacing: 10px; color: #25D366; background: #f0f0f0; padding: 20px; display: inline-block; border-radius: 10px;">
+                              ${pairingCodes[v].match(/.{1,4}/g).join('-')}
+                          </h2>
+                          <p style="font-size: 18px;">Enter this code in WhatsApp -> Linked Devices -> Link with Phone Number</p>
+                          <br><br>
+                          <a href="/reset?v=${v}" style="color: red; text-decoration: none; font-size: 16px;">♻️ Reset Session</a>
+                      </div>
+                  `);
+              }
+
+              res.send(`
+                  <div style="text-align:center; font-family:sans-serif; margin-top: 50px;">
+                      <h1>📱 Link ${v} with Phone Number</h1>
+                      <form action="/link" method="GET">
+                          <input type="hidden" name="v" value="${v}">
+                          <input type="text" name="phone" placeholder="e.g. 919876543210 (Country code + Number)" required style="padding:15px; font-size:18px; width:400px; border: 1px solid #ccc; border-radius: 5px;"><br><br>
+                          <button type="submit" style="padding:15px 30px; font-size:18px; cursor:pointer; background:#25D366; color:#fff; border:none; border-radius:5px; font-weight: bold;">Get Pairing Code</button>
+                      </form>
+                      <br><br>
+                      <a href="/reset?v=${v}" style="color: red; text-decoration: none; font-size: 16px;">♻️ Reset Session</a>
+                  </div>
+              `);
+          });
+
+          app.get('/reset', async (req, res) => {
+              const v = req.query.v; 
+              if(!v) return res.send("Specify vendor: ?v=v1 or ?v=v2");
+              await AuthModel.deleteMany({ _id: { $regex: `^${v}-` } });
+              if(sessions[v]) sessions[v].logout();
+              pairingCodes[v] = null;
+              res.send(`<h1>♻️ ${v} Reset.</h1><script>setTimeout(()=>location.href='/link?v=${v}', 3000)</script>`);
+              setTimeout(() => start(v), 2000);
+          });
+
+          app.post('/send', async (req, res) => {
+              const { vendor, number, message } = req.body;
+              const sock = sessions[vendor];
+              if(!sock?.user) return res.status(503).json({ error: `${vendor} Offline` });
+              const jid = number.includes('@') ? number : `${number}@s.whatsapp.net`;
+              await sock.sendMessage(jid, { text: message });
+              res.json({ status: true, via: vendor });
+          });
+
+          app.get('/health', (req, res) => res.send("OK"));
+          app.listen(PORT, () => { start('v1'); start('v2'); });
+          EOF
+
+          printf ":80 {\n reverse_proxy /link* wa-bot:10000\n reverse_proxy /reset* wa-bot:10000\n reverse_proxy /health wa-bot:10000\n reverse_proxy /* n8n:5678\n}\n" > Caddyfile
+          docker run -d --name caddy --network prod-net -p 80:80 -v $(pwd)/Caddyfile:/etc/caddy/Caddyfile caddy:latest
+          
+          docker run -d --name wa-bot --network prod-net --restart unless-stopped -v $(pwd)/whatsapp:/app -w /app -e MONGODB_URI="${{ secrets.MONGODB_URI }}" -e TZ="Asia/Kolkata" node:20-alpine sh -c "apk add --no-cache ffmpeg tzdata && node index.js"
+          
+          curl -s -X POST https://api.telegram.org/bot$TG_TOKEN/sendMessage -d chat_id=$TG_ID -d text="🟢 <b>Deployment Successful @ nexusautomation.dpdns.org</b> (Services Live)" -d parse_mode="HTML"
+
+      # ==================================================================
+      # [PHASE 6]: SECURE NOTIFICATION & EXPORT
+      # ==================================================================
+      - name: 📩 Dispatch Secure Configs
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ZIP_PASS: ${{ secrets.ZIP_PASSWORD }}
+          N8N_KEY: ${{ secrets.N8N_ENCRYPTION_KEY }}
+        run: |
+          echo "Services stabilized. Exporting critical configurations..."
+          sleep 10 
+          
+          if [ -f n8n_data/database.sqlite ]; then
+              docker exec n8n n8n export:workflow --all --output=/home/node/.n8n/workflows.json || true
+              docker exec n8n n8n export:credentials --all --decrypted --output=/home/node/.n8n/creds_decrypted.json || true
+              
+              cd n8n_data
+              
+              if [ -f workflows.json ]; then
+                  zip -P "$ZIP_PASS" n8n_secrets.zip creds_decrypted.json workflows.json || true
+                  
+                  CAPTION1=$'📎 Setup Package: n8n Configuration\nPassword: '"$ZIP_PASS"$'\n🔑 N8N Encryption Key: '"$N8N_KEY"
+                  curl -s -F document=@n8n_secrets.zip -F caption="$CAPTION1" https://api.telegram.org/bot$TG_TOKEN/sendDocument?chat_id=$TG_ID || true
+              fi
+              
+              sqlite3 database.sqlite 'VACUUM;' || true
+              sqlite3 database.sqlite ".backup 'db_snap.sqlite'" || true
+              CAPTION2=$'📎 Application Database\nTimestamp: '$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ")
+              curl -s -F document=@db_snap.sqlite -F caption="$CAPTION2" https://api.telegram.org/bot$TG_TOKEN/sendDocument?chat_id=$TG_ID || true
+              
+              rm -f creds_decrypted.json workflows.json n8n_secrets.zip db_snap.sqlite
+          fi
+
+      # ==================================================================
+      # [PHASE 7]: SERVICE MONITOR & STATE SYNC (Graceful Shutdown Handler)
+      # ==================================================================
+      - name: 🔄 Service Monitor & State Sync
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE }}
+        run: |
+          cleanup() {
+              # Concurrency Guard
+              [ -f /tmp/sync_lock ] && exit 0
+              touch /tmp/sync_lock
+              
+              echo "🛑 Pre-emption Signal Received. Securing State..."
+              
+              # 1. Quiesce Database Node (3s grace period)
+              docker stop -t 3 n8n || true
+              
+              # 2. Terminate External Network Ingress
+              docker kill cloudflared wa-bot || true
+              
+              # 3. Synchronize Persistent Volume
+              timeout 8 node db_manager.js up_fast || true
+              
+              echo "✅ State Sync complete. Exiting deployment runner."
+              exit 0
+          }
+          
+          # Multi-Signal Trapping for GitHub Environments
+          trap 'cleanup' SIGINT SIGTERM SIGHUP
+          
+          START=$(date +%s)
+          echo "System health monitoring active..."
+          
+          while true; do
+              NOW=$(date +%s); DIFF=$((NOW - START))
+              
+              # Enforce rolling update at 5h 50m
+              if [ $DIFF -ge 21000 ]; then
+                  echo "Deployment TTL reaching threshold. Provisioning new runner..."
+                  gh workflow run main.yml
+                  
+                  # Yield to new runner's termination signal
+                  for i in {1..60}; do sleep 5; done 
+                  exit 0
+              fi
+              
+              # Self-Healing Guards
+              if ! docker ps | grep -q wa-bot; then docker restart wa-bot > /dev/null; fi
+              if ! docker ps | grep -q n8n; then docker restart n8n > /dev/null; fi
+              if ! docker ps | grep -q cloudflared; then docker restart cloudflared > /dev/null; fi
+              
+              # Routine State Backup (15 min intervals)
+              if [ $((DIFF % 900)) -lt 60 ] && [ $DIFF -gt 100 ]; then
+                  node db_manager.js up_full >/dev/null 2>&1 || true
+              fi
+              
+              # Micro-Polling fix for immediate trap response (Replaces sleep 60)
+              for k in {1..12}; do sleep 5; done
+          done
